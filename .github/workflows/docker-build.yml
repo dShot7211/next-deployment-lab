@@ -1,153 +1,94 @@
-name: Docker Image Build
+name: Docker Build and Publish
 
-# 1. Workflow triggers
 on:
-  # 1.1 Automatically trigger when code is pushed to main
   push:
     branches:
       - main
 
-  # 1.2 Allow manual execution from the GitHub Actions tab
   workflow_dispatch:
 
-# 2. Workflow permissions
-# Allow the workflow to read repository contents
 permissions:
   contents: read
+  packages: write
 
-# 3. Define workflow jobs
+concurrency:
+  group: docker-publish-main
+  cancel-in-progress: false
+
 jobs:
   docker-build:
-    # 4. Job display name
-    name: Build and Test Docker Image
-
-    # 5. Runner configuration
-    # GitHub provides a temporary Ubuntu virtual machine
+    name: Build, Test and Publish Docker Image
     runs-on: ubuntu-latest
+    timeout-minutes: 20
 
-    # 6. Maximum job execution time
-    # Cancel the job if it exceeds 15 minutes
-    timeout-minutes: 15
-
-    # 7. Define the sequence of steps
     steps:
-      # 7.1 Checkout repository
-      # Download the repository source code onto the runner
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      # 8. Docker image generation
+      - name: Set image name
+        run: |
+          echo "IMAGE_NAME=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
 
-      # 8.1 Verify Docker installation
-      # Check whether Docker is installed and available
       - name: Verify Docker installation
         run: docker version
 
-      # 8.2 Set up Docker Buildx
-      # Configure Docker's advanced build system
-      # Supports build caching and multi-platform builds
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
-      # 8.3 Build Docker image
-      # Build the application image using the Dockerfile
       - name: Build Docker image
         uses: docker/build-push-action@v6
         with:
-          # 8.4 Build context
-          # Use the repository root as the build context
           context: .
-
-          # 8.5 Dockerfile location
-          # Specify which Dockerfile should be used
           file: ./Dockerfile
-
-          # 8.6 Push configuration
-          # Do not push the generated image to a container registry
           push: false
-
-          # 8.7 Load configuration
-          # Load the generated image into the runner's local Docker engine
-          # This allows us to execute docker run in subsequent steps
           load: true
-
-          # 8.8 Docker image tagging
-          # latest: A reusable tag for the current build
-          # github.sha: A unique tag based on the Git commit hash
-          # Both tags point to the same Docker image
+          platforms: linux/amd64
           tags: |
-            next-deployment-lab:latest
-            next-deployment-lab:${{ github.sha }}
-
-          # 8.9 Import Docker build cache
-          # Retrieve previously cached build layers from GitHub Actions
-          # Helps reduce build time by reusing unchanged layers
+            ${{ env.IMAGE_NAME }}:latest
+            ${{ env.IMAGE_NAME }}:${{ github.sha }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
           cache-from: type=gha
-
-          # 8.10 Export Docker build cache
-          # Save build layers for future workflow executions
-          # mode=max includes intermediate build layers as well
           cache-to: type=gha,mode=max
 
-      # 9. Verify Docker image
-      # Display locally available Docker images
-      # Confirm that the image has been successfully generated
       - name: Verify Docker image
         run: docker images
 
-      # 10. Run Docker container
       - name: Run Docker container
-
-        # -d: Run the container in detached/background mode
-        # --name: Assign a name to the container
-        # -p: Map runner port 3000 to container port 3000
-        # 127.0.0.1: Restrict access to the runner itself
-        # Use the image generated in the previous build step
         run: |
           docker run -d \
             --name next-app-test \
             -p 127.0.0.1:3000:3000 \
-            next-deployment-lab:latest
+            "$IMAGE_NAME:$GITHUB_SHA"
 
-      # 11. Test the running application
-      # Send an HTTP request to verify that Next.js is running
       - name: Test application
-
-        # --fail: Fail when the HTTP status is 400 or higher
-        # --show-error: Display errors if the request fails
-        # --silent: Hide the progress meter
-        # --retry 10: Retry a failed request up to 10 times
-        # --retry-delay 3: Wait 3 seconds between retries
-        # --retry-connrefused: Retry if the server is not ready
-        # --retry-all-errors: Also retry transient connection resets during startup
-        # --max-time 5: Limit each request attempt to 5 seconds
         run: |
           curl --fail --show-error --silent \
             --retry 10 \
             --retry-delay 3 \
             --retry-connrefused \
-            --retry-all-errors \
             --max-time 5 \
-            http://localhost:3000/
+            http://127.0.0.1:3000/ \
+            --output /dev/null
 
-      # 12. Display container logs
-      # Useful for debugging application startup and runtime errors
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push Docker images to GHCR
+        if: github.ref == 'refs/heads/main'
+        run: |
+          docker push "$IMAGE_NAME:$GITHUB_SHA"
+          docker push "$IMAGE_NAME:latest"
+
       - name: Show container logs
-
-        # Execute this step even if a previous step fails
         if: always()
-
-        # || true prevents this step from failing the workflow
-        # if the container does not exist
         run: docker logs next-app-test || true
 
-      # 13. Container cleanup
-      # Stop and remove the temporary test container
       - name: Stop and remove container
-
-        # Perform cleanup even if the application test fails
         if: always()
-
-        # -f: Forcefully stop and remove the container
-        # || true: Ignore errors if the container does not exist
         run: docker rm -f next-app-test || true

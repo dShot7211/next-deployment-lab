@@ -1,0 +1,242 @@
+
+
+name: Docker Build and Publish
+
+# 1. Workflow triggers
+on:
+  # 1.1 Automatically trigger when code is pushed to main
+  push:
+    branches:
+      - main
+
+  # 1.2 Allow manual execution from the GitHub Actions tab
+  workflow_dispatch:
+
+# 2. Workflow permissions
+# contents: read => Allow the workflow to read repository contents
+# packages: write => Allow publishing Docker images to GHCR
+permissions:
+  contents: read
+  packages: write
+
+# 3. Workflow concurrency
+# Prevent multiple publishing workflows in the same group from running simultaneously
+concurrency:
+  # 3.1 Concurrency group name
+  # Workflows sharing this group cannot execute simultaneously
+  group: docker-publish-main
+
+  # 3.2 Cancellation configuration
+  # Allow the currently running workflow to complete
+  # A newer workflow may replace an existing pending workflow
+  cancel-in-progress: false
+
+# 4. Define workflow jobs
+jobs:
+  docker-build:
+    # 5. Job display name
+    name: Build, Test and Publish Docker Image
+
+    # 6. Runner configuration
+    # GitHub provides a temporary Ubuntu virtual machine
+    # All build, testing and publishing operations happen on this machine
+    runs-on: ubuntu-latest
+
+    # 7. Maximum job execution time
+    # Cancel the job if it exceeds 20 minutes
+    timeout-minutes: 20
+
+    # 8. Define the sequence of steps
+    steps:
+      # 8.1 Checkout repository
+      # Download the repository source code onto the runner
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # 8.2 Set Docker image name
+      # GITHUB_REPOSITORY contains the repository owner and repository name
+      # The ,, syntax converts the repository name to lowercase
+      # GHCR requires lowercase Docker image repository names
+      # GITHUB_ENV makes IMAGE_NAME available to subsequent workflow steps
+      # Example: ghcr.io/username/next-deployment-lab
+      - name: Set image name
+        run: |
+          echo "IMAGE_NAME=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+
+      # 9. Docker image generation
+
+      # 9.1 Verify Docker installation
+      # Check whether Docker is installed and available on the runner
+      - name: Verify Docker installation
+        run: docker version
+
+      # 9.2 Set up Docker Buildx
+      # Configure Docker's advanced build system
+      # Supports build caching and multi-platform builds
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      # 9.3 Build Docker image
+      # Build the application image using the Dockerfile
+      - name: Build Docker image
+        uses: docker/build-push-action@v6
+        with:
+          # 9.4 Build context
+          # Use the repository root as the build context
+          # Docker can access files within this context during the build
+          context: .
+
+          # 9.5 Dockerfile location
+          # Specify which Dockerfile should be used
+          file: ./Dockerfile
+
+          # 9.6 Push configuration
+          # Do not automatically publish the generated image to GHCR
+          # The image must be tested successfully before publishing
+          push: false
+
+          # 9.7 Load configuration
+          # Load the generated image into the runner's local Docker engine
+          # This allows us to execute docker run and docker push later
+          load: true
+
+          # 9.8 Target platform
+          # Build the Docker image for Linux with AMD64 architecture
+          # Compatible with standard Intel and AMD-based Google Cloud VMs
+          platforms: linux/amd64
+
+          # 9.9 Docker image tagging
+          # latest: A reusable tag representing the latest published build
+          # github.sha: A unique tag based on the Git commit hash
+          # Both tags point to the same Docker image
+          # Commit-specific tags help with version tracking and rollbacks
+          tags: |
+            ${{ env.IMAGE_NAME }}:latest
+            ${{ env.IMAGE_NAME }}:${{ github.sha }}
+
+          # 9.10 Docker image labels
+          # Attach metadata to the generated Docker image
+          # source: Identifies the GitHub repository associated with the image
+          # revision: Identifies the Git commit used to build the image
+          # Helps with repository association, debugging and traceability
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+
+          # 9.11 Import Docker build cache
+          # Retrieve previously cached build layers from GitHub Actions
+          # Helps reduce build time by reusing unchanged layers
+          cache-from: type=gha
+
+          # 9.12 Export Docker build cache
+          # Save build layers for future workflow executions
+          # mode=max includes intermediate build layers as well
+          cache-to: type=gha,mode=max
+
+      # 10. Verify Docker image
+      # Display locally available Docker images
+      # Confirm that the image has been successfully generated
+      # Both latest and commit-specific tags should be visible
+      - name: Verify Docker image
+        run: docker images
+
+      # 11. Run Docker container
+      # Start a temporary container to test the generated Docker image
+      - name: Run Docker container
+
+        # -d: Run the container in detached/background mode
+        # --name: Assign a name to the container
+        # -p: Map runner port 3000 to container port 3000
+        # 127.0.0.1: Restrict access to the runner itself
+        # IMAGE_NAME: Contains the complete GHCR image name
+        # GITHUB_SHA: Ensures we test the image built from the current commit
+        run: |
+          docker run -d \
+            --name next-app-test \
+            -p 127.0.0.1:3000:3000 \
+            "$IMAGE_NAME:$GITHUB_SHA"
+
+      # 12. Test the running application
+      # Send an HTTP request to verify that Next.js is running
+      # If the test fails, subsequent publishing steps will not execute
+      - name: Test application
+
+        # --fail: Fail when the HTTP status is 400 or higher
+        # --show-error: Display errors if the request fails
+        # --silent: Hide the progress meter
+        # --retry 10: Retry a failed request up to 10 times
+        # --retry-delay 3: Wait 3 seconds between retries
+        # --retry-connrefused: Retry if the server is not ready
+        # --retry-all-errors: Also retry connection resets during startup
+        # --max-time 5: Limit each request attempt to 5 seconds
+        # --output /dev/null: Discard the HTML response body
+        run: |
+          curl --fail --show-error --silent \
+            --retry 10 \
+            --retry-delay 3 \
+            --retry-connrefused \
+            --retry-all-errors \
+            --max-time 5 \
+            http://127.0.0.1:3000/ \
+            --output /dev/null
+
+      # 13. Login to GitHub Container Registry
+      # Authenticate the runner with GHCR before publishing Docker images
+      # Authentication is required to push images to the registry
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          # 13.1 Container registry address
+          # ghcr.io is the official GitHub Container Registry
+          registry: ghcr.io
+
+          # 13.2 GitHub username
+          # github.actor contains the username of the workflow initiator
+          username: ${{ github.actor }}
+
+          # 13.3 Authentication token
+          # GITHUB_TOKEN is automatically generated by GitHub Actions
+          # packages: write permission allows this token to publish packages
+          # No manually generated Personal Access Token is required here
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # 14. Push Docker images to GHCR
+      # Publish the successfully built and tested Docker image
+      # Once published, the image can be pulled by our Google Cloud VM
+      - name: Push Docker images to GHCR
+
+        # 14.1 Branch condition
+        # Only publish images when the workflow runs on the main branch
+        # Prevent manually triggered workflows on other branches from publishing
+        if: github.ref == 'refs/heads/main'
+
+        # 14.2 Publish Docker image tags
+        # First push the commit-specific image for version tracking
+        # Then update the latest tag to point to the newly published image
+        # Docker reuses existing registry layers instead of uploading them twice
+        run: |
+          docker push "$IMAGE_NAME:$GITHUB_SHA"
+          docker push "$IMAGE_NAME:latest"
+
+      # 15. Display container logs
+      # Useful for debugging application startup and runtime errors
+      - name: Show container logs
+
+        # Execute this step even if a previous step fails
+        if: always()
+
+        # Display logs generated by the Next.js application
+        # || true prevents this step from failing if the container does not exist
+        run: docker logs next-app-test || true
+
+      # 16. Container cleanup
+      # Stop and remove the temporary test container
+      - name: Stop and remove container
+
+        # Perform cleanup even if application testing or publishing fails
+        if: always()
+
+        # -f: Forcefully stop and remove the container
+        # || true: Ignore errors if the container does not exist
+        # This only removes the local test container, not the published GHCR image
+        run: docker rm -f next-app-test || true
