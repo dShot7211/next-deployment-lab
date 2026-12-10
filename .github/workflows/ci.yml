@@ -1,0 +1,45 @@
+# 7.1 Workflow name
+name: Next.js CI Pipeline
+
+# 7.2 Workflow triggers
+on:
+  push:
+    branches:
+      - main
+
+  workflow_dispatch:
+
+# 7.3 Permissions
+permissions:
+  contents: read
+
+# 7.4 Job configuration
+jobs:
+  build:
+    name: Build Next.js Application
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      # 7.5 Checkout repository
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # 7.6 Setup Node.js
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Verify environment
+        run: |
+          node --version
+          npm --version
+
+      # 7.7 Install dependencies
+      - name: Install dependencies
+        run: npm ci
+      # 7.8 Build application
+      - name: Build application
+        run: npm run build
